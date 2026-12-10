@@ -17,7 +17,7 @@ use crocksdb_ffi::{
     DBPinnableSlice, DBPostWriteCallback, DBSequentialFile, DBTablePropertiesCollection,
     DBTitanDBOptions, DBWritableFile, DBWriteBatch,
 };
-use libc::{self, c_char, c_int, c_void, size_t};
+use libc::{self, c_char, c_int, c_uchar, c_void, size_t};
 use librocksdb_sys::DBMemoryAllocator;
 use metadata::ColumnFamilyMetaData;
 use rocksdb_options::{
@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fmt::{self, Debug, Formatter};
 use std::io;
+use std::marker::PhantomData;
 use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
@@ -3137,6 +3138,212 @@ pub fn run_sst_dump_tool(sst_dump_args: &[String], opts: &DBOptions) {
             args.as_ptr() as *const *const c_char,
             opts.inner,
         );
+    }
+}
+
+/// Samples the data blocks of a column family at a snapshot; see
+/// `rocksdb/block_sampler.h`. `DB::block_sampler` opens it.
+pub struct BlockSampler<'a> {
+    inner: *mut crocksdb_ffi::DBBlockSampler,
+    _db: PhantomData<&'a DB>,
+}
+
+// The sampler holds its own reference to the memtables and files that it
+// reads, and no state of the thread that opened it.
+unsafe impl Send for BlockSampler<'_> {}
+
+impl Drop for BlockSampler<'_> {
+    fn drop(&mut self) {
+        unsafe { crocksdb_ffi::crocksdb_block_sampler_destroy(self.inner) }
+    }
+}
+
+/// Receives the entries of the sampled blocks, one block at a time. Only the
+/// entries that a reader at the snapshot of the sampler can see in the block
+/// are passed.
+pub trait BlockSampleSink {
+    /// Starts block `block_index` of file `file_number` on `level`. The
+    /// memtables come first, as block 0 of file 0 on level -1.
+    /// `prev_index_key` is not less than the last user key of the previous
+    /// block of the file; see `BlockSampleSink::BeginBlock` in
+    /// `rocksdb/block_sampler.h`.
+    fn begin_block(
+        &mut self,
+        level: i32,
+        file_number: u64,
+        block_index: u64,
+        prev_index_key: &[u8],
+    );
+    /// `is_put` is false for a deletion, or for any other entry that is not a
+    /// value.
+    fn entry(&mut self, user_key: &[u8], value: &[u8], is_put: bool);
+    fn end_block(&mut self);
+}
+
+/// The sorted runs that `BlockSampler::probe` visits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeScope {
+    /// The run that holds the file: the memtables for level -1, the file on
+    /// level 0, or the whole level on a higher level.
+    SameRun = 0,
+    /// The runs that are newer than the run that holds the file.
+    NewerRuns = 1,
+}
+
+type ProbeFn<'a> = &'a mut dyn FnMut(&[u8], &[u8], bool) -> bool;
+
+/// A C buffer as a slice. The pointer of an empty buffer can be null.
+unsafe fn c_slice<'a>(p: *const u8, len: size_t) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(p, len)
+    }
+}
+
+unsafe fn sink_of<'a>(ctx: *mut c_void) -> &'a mut &'a mut dyn BlockSampleSink {
+    &mut *(ctx as *mut &mut dyn BlockSampleSink)
+}
+
+extern "C" fn sample_begin_block(
+    ctx: *mut c_void,
+    level: c_int,
+    file_number: u64,
+    block_index: u64,
+    prev_index_key: *const u8,
+    prev_index_key_len: size_t,
+) {
+    unsafe {
+        let prev_index_key = c_slice(prev_index_key, prev_index_key_len);
+        sink_of(ctx).begin_block(level, file_number, block_index, prev_index_key)
+    }
+}
+
+extern "C" fn sample_entry(
+    ctx: *mut c_void,
+    user_key: *const u8,
+    user_key_len: size_t,
+    value: *const u8,
+    value_len: size_t,
+    is_put: c_uchar,
+) {
+    unsafe {
+        let user_key = c_slice(user_key, user_key_len);
+        let value = c_slice(value, value_len);
+        sink_of(ctx).entry(user_key, value, is_put != 0)
+    }
+}
+
+extern "C" fn sample_end_block(ctx: *mut c_void) {
+    unsafe { sink_of(ctx).end_block() }
+}
+
+extern "C" fn probe_entry(
+    ctx: *mut c_void,
+    user_key: *const u8,
+    user_key_len: size_t,
+    value: *const u8,
+    value_len: size_t,
+    is_put: c_uchar,
+) -> c_uchar {
+    unsafe {
+        let f = &mut *(ctx as *mut ProbeFn);
+        let user_key = c_slice(user_key, user_key_len);
+        let value = c_slice(value, value_len);
+        f(user_key, value, is_put != 0) as c_uchar
+    }
+}
+
+impl BlockSampler<'_> {
+    /// Passes to `sink` the entries with a user key in [`lower`, `upper`) of
+    /// one random block in each group of `group_size` consecutive blocks of
+    /// every SST file, and all the entries of the memtables in the range.
+    ///
+    /// Returns `Ok(false)` if the data in the range does not support block
+    /// sampling, for example because it holds range deletions. `sink` can
+    /// then have received entries, which are not a valid sample.
+    pub fn sample(
+        &mut self,
+        lower: &[u8],
+        upper: &[u8],
+        group_size: u64,
+        seed: u64,
+        mut sink: &mut dyn BlockSampleSink,
+    ) -> Result<bool, String> {
+        unsafe {
+            let sampled = ffi_try!(crocksdb_block_sampler_sample(
+                self.inner,
+                lower.as_ptr(),
+                lower.len(),
+                upper.as_ptr(),
+                upper.len(),
+                group_size,
+                seed,
+                &mut sink as *mut &mut dyn BlockSampleSink as *mut c_void,
+                sample_begin_block,
+                sample_entry,
+                sample_end_block
+            ));
+            Ok(sampled != 0)
+        }
+    }
+
+    /// Passes to `f` the visible entries of the sorted runs in `scope` whose
+    /// user key starts with `prefix` and is not less than `seek`, which must
+    /// start with `prefix`. `f` gets the runs newest first and the entries of
+    /// a run in key order, and returns false to stop the probe.
+    ///
+    /// The probe does not apply range deletions, so it is valid for the keys
+    /// of a range that `sample` accepted. With a prefix extractor, each key
+    /// that starts with `prefix` must have the extracted prefix of `seek`.
+    pub fn probe(
+        &mut self,
+        scope: ProbeScope,
+        level: i32,
+        file_number: u64,
+        seek: &[u8],
+        prefix: &[u8],
+        mut f: &mut dyn FnMut(&[u8], &[u8], bool) -> bool,
+    ) -> Result<(), String> {
+        unsafe {
+            ffi_try!(crocksdb_block_sampler_probe(
+                self.inner,
+                scope as c_int,
+                level,
+                file_number,
+                seek.as_ptr(),
+                seek.len(),
+                prefix.as_ptr(),
+                prefix.len(),
+                &mut f as *mut ProbeFn as *mut c_void,
+                probe_entry
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DB {
+    /// Opens a block sampler of `cf` at `snapshot`.
+    ///
+    /// # Safety
+    ///
+    /// `cf` must belong to this DB, and `snapshot` must not be released before
+    /// the sampler is dropped.
+    pub unsafe fn block_sampler<'a>(
+        &'a self,
+        cf: &'a CFHandle,
+        snapshot: &'a UnsafeSnap,
+    ) -> Result<BlockSampler<'a>, String> {
+        let inner = ffi_try!(crocksdb_block_sampler_open(
+            self.inner,
+            cf.inner,
+            snapshot.get_inner()
+        ));
+        Ok(BlockSampler {
+            inner,
+            _db: PhantomData,
+        })
     }
 }
 

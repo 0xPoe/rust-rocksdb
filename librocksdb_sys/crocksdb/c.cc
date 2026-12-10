@@ -17,6 +17,7 @@
 #include "file/random_access_file_reader.h"
 #include "file/sequence_file_reader.h"
 #include "file/writable_file_writer.h"
+#include "rocksdb/block_sampler.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/comparator.h"
@@ -5712,6 +5713,99 @@ crocksdb_get_properties_of_tables_in_range(
     return nullptr;
   }
   return props.release();
+}
+
+struct crocksdb_block_sampler_t {
+  std::unique_ptr<rocksdb::BlockSampler> rep;
+};
+
+namespace {
+class CallbackBlockSampleSink : public rocksdb::BlockSampleSink {
+ public:
+  CallbackBlockSampleSink(void* ctx,
+                          crocksdb_block_sample_begin_block_cb begin_block,
+                          crocksdb_block_sample_entry_cb entry,
+                          crocksdb_block_sample_end_block_cb end_block)
+      : ctx_(ctx),
+        begin_block_(begin_block),
+        entry_(entry),
+        end_block_(end_block) {}
+
+  void BeginBlock(int level, uint64_t file_number, uint64_t block_index,
+                  const Slice& prev_index_key) override {
+    begin_block_(ctx_, level, file_number, block_index, prev_index_key.data(),
+                 prev_index_key.size());
+  }
+
+  void Entry(const Slice& user_key, const Slice& value, bool is_put) override {
+    entry_(ctx_, user_key.data(), user_key.size(), value.data(), value.size(),
+           is_put);
+  }
+
+  void EndBlock() override { end_block_(ctx_); }
+
+ private:
+  void* ctx_;
+  crocksdb_block_sample_begin_block_cb begin_block_;
+  crocksdb_block_sample_entry_cb entry_;
+  crocksdb_block_sample_end_block_cb end_block_;
+};
+}  // namespace
+
+crocksdb_block_sampler_t* crocksdb_block_sampler_open(
+    crocksdb_t* db, crocksdb_column_family_handle_t* cf,
+    const crocksdb_snapshot_t* snapshot, char** errptr) {
+  std::unique_ptr<rocksdb::BlockSampler> sampler;
+  Status s = rocksdb::BlockSampler::Open(db->rep, cf->rep, snapshot->rep,
+                                         &sampler);
+  if (SaveError(errptr, s)) {
+    return nullptr;
+  }
+  auto* out = new crocksdb_block_sampler_t;
+  out->rep = std::move(sampler);
+  return out;
+}
+
+void crocksdb_block_sampler_destroy(crocksdb_block_sampler_t* sampler) {
+  delete sampler;
+}
+
+unsigned char crocksdb_block_sampler_sample(
+    crocksdb_block_sampler_t* sampler, const char* lower, size_t lower_len,
+    const char* upper, size_t upper_len, uint64_t group_size, uint64_t seed,
+    void* ctx, crocksdb_block_sample_begin_block_cb begin_block,
+    crocksdb_block_sample_entry_cb entry,
+    crocksdb_block_sample_end_block_cb end_block, char** errptr) {
+  CallbackBlockSampleSink sink(ctx, begin_block, entry, end_block);
+  Slice lower_key(lower, lower_len);
+  Slice upper_key(upper, upper_len);
+  Status s =
+      sampler->rep->Sample(lower_key, upper_key, group_size, seed, &sink);
+  if (s.IsNotSupported()) {
+    return 0;
+  }
+  return !SaveError(errptr, s);
+}
+
+void crocksdb_block_sampler_probe(
+    crocksdb_block_sampler_t* sampler, int scope, int level,
+    uint64_t file_number, const char* seek, size_t seek_len, const char* prefix,
+    size_t prefix_len, void* ctx, crocksdb_block_sample_probe_cb cb,
+    char** errptr) {
+  if (scope != rocksdb::BlockSampler::kSameRun &&
+      scope != rocksdb::BlockSampler::kNewerRuns) {
+    SaveError(errptr, Status::InvalidArgument("unknown probe scope"));
+    return;
+  }
+  auto probe_scope = static_cast<rocksdb::BlockSampler::ProbeScope>(scope);
+  Status s = sampler->rep->Probe(
+      probe_scope, level, file_number, Slice(seek, seek_len),
+      Slice(prefix, prefix_len),
+      [&](const Slice& user_key, const Slice& value, bool is_put) {
+        return cb(ctx, user_key.data(), user_key.size(), value.data(),
+                  value.size(), is_put) != 0;
+      });
+  SaveError(errptr, s);
 }
 
 void crocksdb_set_bottommost_compression(crocksdb_options_t* opt, uint32_t c) {

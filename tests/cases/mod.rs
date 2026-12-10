@@ -1,3 +1,4 @@
+mod test_block_sampler;
 mod test_checkpoint;
 mod test_column_family;
 mod test_compact_range;

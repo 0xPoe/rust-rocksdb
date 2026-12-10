@@ -2265,6 +2265,54 @@ crocksdb_get_properties_of_tables_in_range(
     const char* const* limit_keys, const size_t* limit_keys_lens,
     char** errptr);
 
+/* Block sampler: samples the data blocks of a column family at a snapshot.
+   See rocksdb/block_sampler.h. */
+
+typedef struct crocksdb_block_sampler_t crocksdb_block_sampler_t;
+typedef void (*crocksdb_block_sample_begin_block_cb)(void* ctx, int level,
+                                                     uint64_t file_number,
+                                                     uint64_t block_index,
+                                                     const char* prev_index_key,
+                                                     size_t prev_index_key_len);
+typedef void (*crocksdb_block_sample_entry_cb)(
+    void* ctx, const char* user_key, size_t user_key_len, const char* value,
+    size_t value_len, unsigned char is_put);
+typedef void (*crocksdb_block_sample_end_block_cb)(void* ctx);
+/* Returns 0 to stop the probe. */
+typedef unsigned char (*crocksdb_block_sample_probe_cb)(
+    void* ctx, const char* user_key, size_t user_key_len, const char* value,
+    size_t value_len, unsigned char is_put);
+
+/* `snapshot` must not be null, and `cf` must belong to `db`. The sampler
+   must be destroyed before `db`, `cf` and `snapshot`. */
+extern C_ROCKSDB_LIBRARY_API crocksdb_block_sampler_t*
+crocksdb_block_sampler_open(crocksdb_t* db, crocksdb_column_family_handle_t* cf,
+                            const crocksdb_snapshot_t* snapshot,
+                            char** errptr);
+
+extern C_ROCKSDB_LIBRARY_API void crocksdb_block_sampler_destroy(
+    crocksdb_block_sampler_t* sampler);
+
+/* Returns 1 if it sampled the range [lower, upper), or 0 if the data in the
+   range does not support block sampling, for example because it holds range
+   deletions. In that case the callbacks can have received entries. Other
+   errors go to `errptr`. */
+extern C_ROCKSDB_LIBRARY_API unsigned char crocksdb_block_sampler_sample(
+    crocksdb_block_sampler_t* sampler, const char* lower, size_t lower_len,
+    const char* upper, size_t upper_len, uint64_t group_size, uint64_t seed,
+    void* ctx, crocksdb_block_sample_begin_block_cb begin_block,
+    crocksdb_block_sample_entry_cb entry,
+    crocksdb_block_sample_end_block_cb end_block, char** errptr);
+
+/* `scope` is 0 for the sorted run that holds the file, or 1 for the sorted
+   runs that are newer than it. The probe does not apply range deletions, so
+   it is valid for the keys of a range that a sample accepted. */
+extern C_ROCKSDB_LIBRARY_API void crocksdb_block_sampler_probe(
+    crocksdb_block_sampler_t* sampler, int scope, int level,
+    uint64_t file_number, const char* seek, size_t seek_len, const char* prefix,
+    size_t prefix_len, void* ctx, crocksdb_block_sample_probe_cb cb,
+    char** errptr);
+
 /* Get All Key Versions */
 
 extern C_ROCKSDB_LIBRARY_API void crocksdb_keyversions_destroy(

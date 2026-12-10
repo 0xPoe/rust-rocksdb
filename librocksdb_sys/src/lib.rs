@@ -3084,6 +3084,72 @@ extern "C" {
     pub fn ctitandb_checkpoint_object_destroy(check_point: *mut DBCheckpoint);
 }
 
+#[repr(C)]
+pub struct DBBlockSampler(c_void);
+
+pub type DBBlockSampleBeginBlockCb = extern "C" fn(
+    ctx: *mut c_void,
+    level: c_int,
+    file_number: u64,
+    block_index: u64,
+    prev_index_key: *const u8,
+    prev_index_key_len: size_t,
+);
+pub type DBBlockSampleEntryCb = extern "C" fn(
+    ctx: *mut c_void,
+    user_key: *const u8,
+    user_key_len: size_t,
+    value: *const u8,
+    value_len: size_t,
+    is_put: c_uchar,
+);
+pub type DBBlockSampleEndBlockCb = extern "C" fn(ctx: *mut c_void);
+pub type DBBlockSampleProbeCb = extern "C" fn(
+    ctx: *mut c_void,
+    user_key: *const u8,
+    user_key_len: size_t,
+    value: *const u8,
+    value_len: size_t,
+    is_put: c_uchar,
+) -> c_uchar;
+
+extern "C" {
+    pub fn crocksdb_block_sampler_open(
+        db: *mut DBInstance,
+        cf: *mut DBCFHandle,
+        snapshot: *const DBSnapshot,
+        errptr: *mut *mut c_char,
+    ) -> *mut DBBlockSampler;
+    pub fn crocksdb_block_sampler_destroy(sampler: *mut DBBlockSampler);
+    pub fn crocksdb_block_sampler_sample(
+        sampler: *mut DBBlockSampler,
+        lower: *const u8,
+        lower_len: size_t,
+        upper: *const u8,
+        upper_len: size_t,
+        group_size: u64,
+        seed: u64,
+        ctx: *mut c_void,
+        begin_block: DBBlockSampleBeginBlockCb,
+        entry: DBBlockSampleEntryCb,
+        end_block: DBBlockSampleEndBlockCb,
+        errptr: *mut *mut c_char,
+    ) -> c_uchar;
+    pub fn crocksdb_block_sampler_probe(
+        sampler: *mut DBBlockSampler,
+        scope: c_int,
+        level: c_int,
+        file_number: u64,
+        seek: *const u8,
+        seek_len: size_t,
+        prefix: *const u8,
+        prefix_len: size_t,
+        ctx: *mut c_void,
+        cb: DBBlockSampleProbeCb,
+        errptr: *mut *mut c_char,
+    );
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
